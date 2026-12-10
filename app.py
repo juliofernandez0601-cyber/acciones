@@ -91,6 +91,41 @@ def _bpa_estimado(t):
     return None
 
 
+def _clave_av():
+    try:
+        return st.secrets.get("ALPHAVANTAGE_KEY", "")
+    except Exception:
+        return ""
+
+
+def alpha_vantage(ticker):
+    """Ficha de la empresa en Alpha Vantage (gratis: 25 consultas al día).
+    Solo se guarda en caché si la respuesta es buena."""
+    clave = _clave_av()
+    if not clave:
+        return {"error": "Falta la clave de Alpha Vantage en los Secrets de la app."}
+    try:
+        return _av_cache(ticker, clave)
+    except _Incompleto as e:
+        return e.r
+
+
+@st.cache_data(ttl=86400, show_spinner=False)  # 24 h: los beneficios cambian poco y el límite es bajo
+def _av_cache(ticker, clave):
+    import requests
+    try:
+        d = requests.get("https://www.alphavantage.co/query",
+                         params={"function": "OVERVIEW", "symbol": ticker, "apikey": clave},
+                         timeout=15).json()
+    except Exception:
+        raise _Incompleto({"error": "Alpha Vantage no respondió."})
+    if "Note" in d or "Information" in d:
+        raise _Incompleto({"error": "Se agotaron las 25 consultas diarias gratis de Alpha Vantage. Vuelve mañana."})
+    if not d or "Symbol" not in d:
+        raise _Incompleto({"error": "Alpha Vantage no tiene datos de este ticker (solo cubre bien EE. UU.)."})
+    return d
+
+
 class _Incompleto(Exception):
     """Resultado sin beneficios: no se guarda en caché para reintentar la próxima vez."""
     def __init__(self, r):
@@ -147,6 +182,30 @@ def _analizar(ticker):
         if bpa_fut is not None:
             respaldo.append("BPA estimado tomado del consenso de analistas")
     crec, fuente = _crecimiento_5a(t), "analistas, 5 años"
+
+    # Respaldo 2: Alpha Vantage, si Yahoo no dio los beneficios
+    nombre = info.get("shortName") or info.get("longName") or ""
+    aviso_av = ""
+    if bpa is None and bpa_fut is None:
+        av = alpha_vantage(ticker)
+        if "error" in av:
+            aviso_av = av["error"]
+        else:
+            bpa = _num(av.get("EPS"))
+            precio_av = None
+            mc, acc = _num(av.get("MarketCapitalization")), _num(av.get("SharesOutstanding"))
+            if mc and acc:
+                precio_av = mc / acc
+            fpe = _num(av.get("ForwardPE"))
+            if fpe and fpe > 0 and precio_av:
+                bpa_fut = precio_av / fpe
+            pe_av, peg_av = _num(av.get("PERatio")), _num(av.get("PEGRatio"))
+            if crec is None and pe_av and peg_av and peg_av > 0:
+                crec, fuente = pe_av / peg_av, "analistas (vía Alpha Vantage)"
+            nombre = nombre or av.get("Name") or ""
+            if bpa is not None or bpa_fut is not None:
+                respaldo.append("Beneficios tomados de Alpha Vantage (precio de Yahoo)")
+
     if crec is None and bpa and bpa > 0 and bpa_fut:
         crec, fuente = (bpa_fut / bpa - 1) * 100, "implícito (BPA actual → estimado)"
     if crec is None:
@@ -157,7 +216,7 @@ def _analizar(ticker):
     peg = per / crec if per and crec and crec > 0 else None
     r = {
         "ticker": ticker,
-        "nombre": info.get("shortName") or info.get("longName") or "",
+        "nombre": nombre,
         "moneda": moneda,
         "respaldo": respaldo,
         "sector": info.get("sector") or "",
@@ -167,7 +226,7 @@ def _analizar(ticker):
         "lectura": lectura(per, crec, peg, bpa),
     }
     if bpa is None and bpa_fut is None:
-        r["lectura"] = "Yahoo no envió los beneficios. Pulsa Analizar otra vez en un minuto."
+        r["lectura"] = "No llegaron los beneficios. " + (aviso_av or "Pulsa Analizar otra vez en un minuto.")
         raise _Incompleto(r)
     return r
 
