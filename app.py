@@ -1,0 +1,177 @@
+"""
+Valoración de acciones: PER, PER futuro y PEG con datos de Yahoo Finance.
+App web hecha con Streamlit. Herramienta educativa, no es asesoramiento financiero.
+"""
+import io
+import math
+
+import pandas as pd
+import streamlit as st
+import yfinance as yf
+
+st.set_page_config(page_title="PER, PER futuro y PEG", page_icon="📈", layout="wide")
+
+
+# ---------------- datos ----------------
+def _num(v):
+    try:
+        v = float(v)
+        return v if math.isfinite(v) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _crecimiento_5a(t):
+    """Crecimiento anual del BPA estimado por analistas a 5 años (%), si existe."""
+    try:
+        ge = t.growth_estimates
+        if ge is None or ge.empty:
+            return None
+        for k in ("+5y", "LTG"):
+            if k in ge.index:
+                fila = ge.loc[k]
+                for col in ("stockTrend", "stock", t.ticker):
+                    if col in fila.index and _num(fila[col]) is not None:
+                        return _num(fila[col]) * 100
+                v = _num(fila.iloc[0])
+                return v * 100 if v is not None else None
+    except Exception:
+        return None
+    return None
+
+
+def lectura(per, crec, peg, bpa):
+    if bpa is not None and bpa <= 0:
+        return "Pérdidas: PER y PEG no sirven"
+    if per is None:
+        return "Faltan datos"
+    if crec is not None and crec <= 0:
+        return "Sin crecimiento: posible trampa de valor"
+    if peg is None:
+        return "Sin dato de crecimiento"
+    if peg < 1:
+        return "Parece barata vs. su crecimiento"
+    if peg <= 1.5:
+        return "Valoración razonable"
+    if peg <= 2:
+        return "Algo cara"
+    return "Parece cara vs. su crecimiento"
+
+
+@st.cache_data(ttl=900, show_spinner=False)  # guarda 15 min para no saturar a Yahoo
+def analizar(ticker):
+    t = yf.Ticker(ticker)
+    try:
+        info = t.info or {}
+    except Exception as e:
+        msg = str(e)
+        if "Too Many Requests" in msg or "Rate" in msg:
+            return {"ticker": ticker, "error": "Yahoo está limitando las consultas. Espera un minuto y vuelve a intentar."}
+        return {"ticker": ticker, "error": "No se pudieron descargar los datos."}
+
+    precio = _num(info.get("currentPrice")) or _num(info.get("regularMarketPrice"))
+    if precio is None:
+        try:
+            precio = _num(t.fast_info["lastPrice"])
+        except Exception:
+            pass
+    if precio is None:
+        return {"ticker": ticker, "error": "Ticker no encontrado o sin precio."}
+
+    bpa = _num(info.get("trailingEps"))
+    bpa_fut = _num(info.get("forwardEps"))
+    crec, fuente = _crecimiento_5a(t), "analistas, 5 años"
+    if crec is None and bpa and bpa > 0 and bpa_fut:
+        crec, fuente = (bpa_fut / bpa - 1) * 100, "implícito (BPA actual → estimado)"
+    if crec is None:
+        fuente = "sin dato"
+
+    per = precio / bpa if bpa and bpa > 0 else None
+    per_fut = precio / bpa_fut if bpa_fut and bpa_fut > 0 else None
+    peg = per / crec if per and crec and crec > 0 else None
+    return {
+        "ticker": ticker,
+        "nombre": info.get("shortName") or info.get("longName") or "",
+        "moneda": info.get("currency") or "",
+        "sector": info.get("sector") or "",
+        "precio": precio, "bpa": bpa, "bpa_fut": bpa_fut,
+        "per": per, "per_fut": per_fut, "crec": crec, "fuente_crec": fuente,
+        "peg": peg, "peg_yahoo": _num(info.get("trailingPegRatio")) or _num(info.get("pegRatio")),
+        "lectura": lectura(per, crec, peg, bpa),
+    }
+
+
+def f(v, d=2, suf=""):
+    return "—" if v is None else f"{v:,.{d}f}{suf}"
+
+
+def color(peg):
+    if peg is None:
+        return "gray"
+    return "green" if peg < 1 else "orange" if peg <= 2 else "red"
+
+
+# ---------------- interfaz ----------------
+st.title("¿Barata o cara? PER, PER futuro y PEG")
+st.caption("Escribe uno o varios tickers. Los datos vienen de Yahoo Finance.")
+
+with st.form("buscar"):
+    c1, c2 = st.columns([5, 1], vertical_alignment="bottom")
+    entrada = c1.text_input("Tickers", value="AAPL MSFT NVDA",
+                            placeholder="Ej.: AAPL, MSFT, KO", label_visibility="collapsed")
+    enviar = c2.form_submit_button("Analizar", type="primary", width="stretch")
+
+tickers = list(dict.fromkeys(t.upper() for t in entrada.replace(",", " ").split()))[:15]
+
+if tickers:
+    with st.spinner("Descargando datos..."):
+        res = [analizar(t) for t in tickers]
+    ok = [r for r in res if "error" not in r]
+
+    for r in res:
+        if "error" in r:
+            st.error(f"**{r['ticker']}**: {r['error']}")
+
+    for r in ok:
+        with st.container(border=True):
+            st.markdown(f"### {r['ticker']} · {r['nombre']}")
+            st.markdown(f":{color(r['peg'])}[**{r['lectura']}**]")
+            m = st.columns(5)
+            m[0].metric("Precio", f"{f(r['precio'])} {r['moneda']}")
+            m[1].metric("PER", f(r["per"], 1), help="Precio ÷ BPA de los últimos 12 meses")
+            delta = None
+            if r["per"] and r["per_fut"]:
+                delta = f"{(r['per_fut'] / r['per'] - 1) * 100:+.0f}% vs PER"
+            m[2].metric("PER futuro", f(r["per_fut"], 1), delta=delta, delta_color="inverse",
+                        help="Precio ÷ BPA estimado por analistas")
+            m[3].metric("Crecimiento", f(r["crec"], 1, " %"), help=f"Fuente: {r['fuente_crec']}")
+            m[4].metric("PEG", f(r["peg"]), help="PER ÷ crecimiento anual (%). <1 barata, 1–1,5 razonable, >2 cara")
+            st.caption(f"BPA últimos 12 meses: {f(r['bpa'])} · BPA estimado: {f(r['bpa_fut'])} · "
+                       f"Crecimiento: {r['fuente_crec']} · PEG según Yahoo: {f(r['peg_yahoo'])}")
+
+    if len(ok) > 1:
+        st.subheader("Comparativa")
+        df = pd.DataFrame(ok).sort_values("peg", na_position="last")
+        tabla = df[["ticker", "nombre", "precio", "per", "per_fut", "crec", "peg", "lectura"]].rename(columns={
+            "ticker": "Ticker", "nombre": "Nombre", "precio": "Precio", "per": "PER",
+            "per_fut": "PER futuro", "crec": "Crec. %", "peg": "PEG", "lectura": "Lectura"})
+        st.dataframe(tabla, hide_index=True, width="stretch", column_config={
+            "Precio": st.column_config.NumberColumn(format="%.2f"),
+            "PER": st.column_config.NumberColumn(format="%.1f"),
+            "PER futuro": st.column_config.NumberColumn(format="%.1f"),
+            "Crec. %": st.column_config.NumberColumn(format="%.1f"),
+            "PEG": st.column_config.NumberColumn(format="%.2f"),
+        })
+        buf = io.BytesIO()
+        tabla.to_excel(buf, index=False)
+        st.download_button("Descargar Excel", buf.getvalue(), "acciones.xlsx",
+                           "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+with st.expander("¿Cómo se leen estos ratios?"):
+    st.markdown(
+        "- **PER**: cuántos años de beneficios actuales pagas por la acción. Compáralo con su sector y su historia.\n"
+        "- **PER futuro**: igual, pero con el beneficio estimado. Si es menor que el PER, se espera que el beneficio suba.\n"
+        "- **PEG**: PER ajustado al crecimiento. Por debajo de 1 suele leerse como barato, 1–1,5 razonable, por encima de 2 caro.\n"
+        "- Con pérdidas o sin crecimiento, estos ratios no sirven; mira otros como precio/ventas."
+    )
+st.caption("Herramienta educativa, no es asesoramiento financiero. Los datos pueden tener retraso o errores.")
