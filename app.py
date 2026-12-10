@@ -4,6 +4,7 @@ App web hecha con Streamlit. Herramienta educativa, no es asesoramiento financie
 """
 import io
 import math
+import time
 
 import pandas as pd
 import streamlit as st
@@ -58,16 +59,65 @@ def lectura(per, crec, peg, bpa):
     return "Parece cara vs. su crecimiento"
 
 
-@st.cache_data(ttl=900, show_spinner=False)  # guarda 15 min para no saturar a Yahoo
-def analizar(ticker):
-    t = yf.Ticker(ticker)
+def _bpa_ttm_balance(t):
+    """BPA de los últimos 12 meses sumando los 4 últimos trimestres del estado de resultados."""
+    for fuente in ("quarterly_income_stmt", "income_stmt"):
+        try:
+            df = getattr(t, fuente)
+            if df is None or df.empty:
+                continue
+            for fila in ("Diluted EPS", "Basic EPS"):
+                if fila in df.index:
+                    vals = [v for v in (_num(x) for x in df.loc[fila].tolist()) if v is not None]
+                    if fuente == "quarterly_income_stmt" and len(vals) >= 4:
+                        return sum(vals[:4])
+                    if fuente == "income_stmt" and vals:
+                        return vals[0]
+        except Exception:
+            continue
+    return None
+
+
+def _bpa_estimado(t):
+    """BPA estimado por analistas (próximo año, o el actual si no hay)."""
     try:
-        info = t.info or {}
-    except Exception as e:
-        msg = str(e)
-        if "Too Many Requests" in msg or "Rate" in msg:
-            return {"ticker": ticker, "error": "Yahoo está limitando las consultas. Espera un minuto y vuelve a intentar."}
-        return {"ticker": ticker, "error": "No se pudieron descargar los datos."}
+        ee = t.earnings_estimate
+        if ee is not None and not ee.empty and "avg" in ee.columns:
+            for k in ("+1y", "0y"):
+                if k in ee.index and _num(ee.loc[k, "avg"]) is not None:
+                    return _num(ee.loc[k, "avg"])
+    except Exception:
+        pass
+    return None
+
+
+class _Incompleto(Exception):
+    """Resultado sin beneficios: no se guarda en caché para reintentar la próxima vez."""
+    def __init__(self, r):
+        self.r = r
+
+
+def analizar(ticker):
+    try:
+        return _analizar(ticker)
+    except _Incompleto as e:
+        return e.r
+
+
+@st.cache_data(ttl=900, show_spinner=False)  # guarda 15 min para no saturar a Yahoo
+def _analizar(ticker):
+    t = yf.Ticker(ticker)
+    info = {}
+    for intento in range(2):  # Yahoo a veces devuelve la ficha vacía: reintenta una vez
+        try:
+            info = t.info or {}
+        except Exception as e:
+            if "Too Many Requests" in str(e) or "Rate" in str(e):
+                raise _Incompleto({"ticker": ticker, "error": "Yahoo está limitando las consultas. Espera un minuto y vuelve a intentar."})
+            info = {}
+        if info.get("trailingEps") is not None or info.get("forwardEps") is not None:
+            break
+        time.sleep(1)
 
     precio = _num(info.get("currentPrice")) or _num(info.get("regularMarketPrice"))
     if precio is None:
@@ -76,10 +126,26 @@ def analizar(ticker):
         except Exception:
             pass
     if precio is None:
-        return {"ticker": ticker, "error": "Ticker no encontrado o sin precio."}
+        raise _Incompleto({"ticker": ticker, "error": "Ticker no encontrado o sin precio."})
+
+    moneda = info.get("currency")
+    if not moneda:
+        try:
+            moneda = t.fast_info["currency"]
+        except Exception:
+            moneda = ""
 
     bpa = _num(info.get("trailingEps"))
     bpa_fut = _num(info.get("forwardEps"))
+    respaldo = []
+    if bpa is None:
+        bpa = _bpa_ttm_balance(t)
+        if bpa is not None:
+            respaldo.append("BPA calculado con los últimos 4 trimestres")
+    if bpa_fut is None:
+        bpa_fut = _bpa_estimado(t)
+        if bpa_fut is not None:
+            respaldo.append("BPA estimado tomado del consenso de analistas")
     crec, fuente = _crecimiento_5a(t), "analistas, 5 años"
     if crec is None and bpa and bpa > 0 and bpa_fut:
         crec, fuente = (bpa_fut / bpa - 1) * 100, "implícito (BPA actual → estimado)"
@@ -89,16 +155,21 @@ def analizar(ticker):
     per = precio / bpa if bpa and bpa > 0 else None
     per_fut = precio / bpa_fut if bpa_fut and bpa_fut > 0 else None
     peg = per / crec if per and crec and crec > 0 else None
-    return {
+    r = {
         "ticker": ticker,
         "nombre": info.get("shortName") or info.get("longName") or "",
-        "moneda": info.get("currency") or "",
+        "moneda": moneda,
+        "respaldo": respaldo,
         "sector": info.get("sector") or "",
         "precio": precio, "bpa": bpa, "bpa_fut": bpa_fut,
         "per": per, "per_fut": per_fut, "crec": crec, "fuente_crec": fuente,
         "peg": peg, "peg_yahoo": _num(info.get("trailingPegRatio")) or _num(info.get("pegRatio")),
         "lectura": lectura(per, crec, peg, bpa),
     }
+    if bpa is None and bpa_fut is None:
+        r["lectura"] = "Yahoo no envió los beneficios. Pulsa Analizar otra vez en un minuto."
+        raise _Incompleto(r)
+    return r
 
 
 def f(v, d=2, suf=""):
@@ -113,28 +184,76 @@ def color(peg):
 
 # ---------------- interfaz ----------------
 st.title("¿Barata o cara? PER, PER futuro y PEG")
-st.caption("Escribe uno o varios tickers. Los datos vienen de Yahoo Finance.")
+st.caption("Escribe el ticker o el nombre de la empresa. Varias, separadas por coma: "
+           "AAPL, coca cola, microsoft. Los datos vienen de Yahoo Finance.")
 
 with st.form("buscar"):
     c1, c2 = st.columns([5, 1], vertical_alignment="bottom")
-    entrada = c1.text_input("Tickers", value="AAPL MSFT NVDA",
-                            placeholder="Ej.: AAPL, MSFT, KO", label_visibility="collapsed")
+    entrada = c1.text_input("Acciones", value="AAPL, coca cola, microsoft",
+                            placeholder="Ej.: AAPL, coca cola, nvidia", label_visibility="collapsed")
     enviar = c2.form_submit_button("Analizar", type="primary", width="stretch")
 
-tickers = list(dict.fromkeys(t.upper() for t in entrada.replace(",", " ").split()))[:15]
 
-if tickers:
-    with st.spinner("Descargando datos..."):
-        res = [analizar(t) for t in tickers]
+def _partes(texto):
+    """Separa por comas. Sin comas y todo en MAYÚSCULAS ('AAPL MSFT'): son varios tickers."""
+    out = []
+    for p in texto.split(","):
+        p = p.strip()
+        if not p:
+            continue
+        if " " in p and p == p.upper() and all(len(w) <= 6 for w in p.split()):
+            out += p.split()
+        else:
+            out.append(p)
+    return out[:15]
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def buscar(consulta):
+    """Convierte nombre o ticker en ticker con el buscador de Yahoo.
+    Devuelve (ticker, otras coincidencias [(ticker, nombre)])."""
+    q = consulta.strip()
+    try:
+        quotes = yf.Search(q, max_results=8, news_count=0).quotes or []
+    except Exception:
+        quotes = []
+    cand = [(x.get("symbol"), x.get("shortname") or x.get("longname") or "")
+            for x in quotes if x.get("symbol") and x.get("quoteType") in ("EQUITY", "ETF")]
+    if not cand:
+        return q.upper().replace(" ", ""), []
+    exacto = [c for c in cand if c[0].upper() == q.upper()]
+    elegido = exacto[0] if exacto else cand[0]
+    return elegido[0], [c for c in cand if c[0] != elegido[0]][:4]
+
+
+consultas = _partes(entrada)
+
+if consultas:
+    with st.spinner("Buscando y descargando datos..."):
+        resueltos = [(q, *buscar(q)) for q in consultas]
+        vistos, res = set(), []
+        for q, tk, otros in resueltos:
+            if tk in vistos:
+                continue
+            vistos.add(tk)
+            r = dict(analizar(tk))
+            r["busqueda"] = q if q.upper() != tk.upper() else ""
+            r["otros"] = otros
+            res.append(r)
     ok = [r for r in res if "error" not in r]
 
     for r in res:
         if "error" in r:
-            st.error(f"**{r['ticker']}**: {r['error']}")
+            st.error(f"**{r['ticker']}**: {r['error']}"
+                     + (f" (buscaste “{r['busqueda']}”)" if r.get("busqueda") else ""))
 
     for r in ok:
         with st.container(border=True):
             st.markdown(f"### {r['ticker']} · {r['nombre']}")
+            if r.get("busqueda"):
+                otros = ", ".join(f"{s} ({n})" if n else s for s, n in r["otros"])
+                st.caption(f"Resultado para “{r['busqueda']}”."
+                           + (f" ¿No era esta? Otras coincidencias: {otros}. Escribe su ticker." if otros else ""))
             st.markdown(f":{color(r['peg'])}[**{r['lectura']}**]")
             m = st.columns(5)
             m[0].metric("Precio", f"{f(r['precio'])} {r['moneda']}")
@@ -146,6 +265,8 @@ if tickers:
                         help="Precio ÷ BPA estimado por analistas")
             m[3].metric("Crecimiento", f(r["crec"], 1, " %"), help=f"Fuente: {r['fuente_crec']}")
             m[4].metric("PEG", f(r["peg"]), help="PER ÷ crecimiento anual (%). <1 barata, 1–1,5 razonable, >2 cara")
+            if r.get("respaldo"):
+                st.caption("ℹ️ " + " · ".join(r["respaldo"]))
             st.caption(f"BPA últimos 12 meses: {f(r['bpa'])} · BPA estimado: {f(r['bpa_fut'])} · "
                        f"Crecimiento: {r['fuente_crec']} · PEG según Yahoo: {f(r['peg_yahoo'])}")
 
