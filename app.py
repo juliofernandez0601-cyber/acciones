@@ -124,8 +124,11 @@ def _fh_cache(ticker, clave):
                             params={"symbol": ticker, "metric": "all", "token": clave}, timeout=15)
     except Exception:
         raise _Incompleto({"error": "Finnhub no respondió."})
-    if resp.status_code in (401, 403):
-        raise _Incompleto({"error": "Finnhub rechazó la clave: revisa FINNHUB_KEY en los Secrets."})
+    if resp.status_code == 401:
+        raise _Incompleto({"error": "Finnhub dice que la clave no es válida: revisa FINNHUB_KEY en los Secrets."})
+    if resp.status_code == 403:
+        raise _Incompleto({"error": f"Finnhub no da acceso a {ticker} con el plan gratis (suele pasar con acciones fuera de EE. UU.). "
+                                    f"Respuesta: «{resp.text[:150]}»"})
     if resp.status_code == 429:
         raise _Incompleto({"error": "Demasiadas consultas a Finnhub en un minuto. Espera un momento."})
     try:
@@ -244,7 +247,9 @@ def _analizar(ticker):
                 if pe_fh and pe_fh > 0:
                     bpa = precio / pe_fh
             crec_hist = _num(m.get("epsGrowth5Y"))
-            if bpa is not None:
+            if bpa is None:
+                avisos.append("Finnhub respondió, pero sin el BPA de esta acción.")
+            else:
                 respaldo.append("BPA de 12 meses tomado de Finnhub (precio de Yahoo)")
 
     # Respaldo 3: Alpha Vantage solo para el BPA estimado (en servidores compartidos suele fallar)
@@ -333,19 +338,19 @@ def _partes(texto):
 @st.cache_data(ttl=86400, show_spinner=False)
 def buscar(consulta):
     """Convierte nombre o ticker en ticker con el buscador de Yahoo.
-    Devuelve (ticker, nombre, otras coincidencias [(ticker, nombre)])."""
+    Devuelve (ticker, nombre, tipo, otras coincidencias [(ticker, nombre)])."""
     q = consulta.strip()
     try:
         quotes = yf.Search(q, max_results=8, news_count=0).quotes or []
     except Exception:
         quotes = []
-    cand = [(x.get("symbol"), x.get("shortname") or x.get("longname") or "")
+    cand = [(x.get("symbol"), x.get("shortname") or x.get("longname") or "", x.get("quoteType"))
             for x in quotes if x.get("symbol") and x.get("quoteType") in ("EQUITY", "ETF")]
     if not cand:
-        return q.upper().replace(" ", ""), "", []
+        return q.upper().replace(" ", ""), "", "", []
     exacto = [c for c in cand if c[0].upper() == q.upper()]
     elegido = exacto[0] if exacto else cand[0]
-    return elegido[0], elegido[1], [c for c in cand if c[0] != elegido[0]][:4]
+    return elegido[0], elegido[1], elegido[2], [c[:2] for c in cand if c[0] != elegido[0]][:4]
 
 
 consultas = _partes(entrada)
@@ -354,7 +359,7 @@ if consultas:
     with st.spinner("Buscando y descargando datos..."):
         resueltos = [(q, *buscar(q)) for q in consultas]
         vistos, res = set(), []
-        for q, tk, nom, otros in resueltos:
+        for q, tk, nom, tipo, otros in resueltos:
             if tk in vistos:
                 continue
             vistos.add(tk)
@@ -363,6 +368,18 @@ if consultas:
             r["otros"] = otros
             if not r.get("nombre"):
                 r["nombre"] = nom
+            if "error" not in r and r.get("bpa") is None and r.get("bpa_fut") is None:
+                if tipo == "ETF":
+                    r["lectura"] = ("Es un ETF (un fondo), no una empresa: no tiene BPA propio, así que "
+                                    "PER y PEG no se calculan aquí. Consulta el PER medio del fondo en la web de la gestora.")
+                elif "." in tk:
+                    r["lectura"] = ("Acción fuera de EE. UU.: el plan gratis de Finnhub no la cubre, "
+                                    "por eso faltan los beneficios.")
+            elif r.get("per") and r["per"] > 100:
+                r["lectura"] = ("PER muy alto: el beneficio de los últimos 12 meses es casi cero, "
+                                "así que PER y PEG no son útiles para esta empresa ahora.")
+            if "error" not in r and r.get("crec") is None and r.get("per") and r["lectura"] == "Sin dato de crecimiento":
+                r["lectura"] = "Sin historial de crecimiento (empresa nueva en bolsa o escindida): no hay PEG."
             res.append(r)
     ok = [r for r in res if "error" not in r]
 
@@ -408,7 +425,7 @@ if consultas:
             "PEG": st.column_config.NumberColumn(format="%.2f"),
         })
         buf = io.BytesIO()
-        tabla.to_excel(buf, index=False)
+        tabla.round(2).to_excel(buf, index=False)
         st.download_button("Descargar Excel", buf.getvalue(), "acciones.xlsx",
                            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
