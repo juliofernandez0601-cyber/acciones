@@ -10,7 +10,7 @@ import pandas as pd
 import streamlit as st
 import yfinance as yf
 
-st.set_page_config(page_title="PER, PER futuro y PEG", page_icon="📈", layout="wide")
+st.set_page_config(page_title="Mis Acciones JJF", page_icon="📈", layout="wide")
 
 
 # ---------------- datos ----------------
@@ -98,6 +98,45 @@ def _clave_av():
         return ""
 
 
+def _clave_fh():
+    try:
+        return st.secrets.get("FINNHUB_KEY", "")
+    except Exception:
+        return ""
+
+
+def finnhub(ticker):
+    """Métricas básicas de Finnhub (gratis: 60 consultas por minuto, acciones de EE. UU.)."""
+    clave = _clave_fh()
+    if not clave:
+        return {"error": "Falta la clave de Finnhub (FINNHUB_KEY) en los Secrets de la app."}
+    try:
+        return _fh_cache(ticker, clave)
+    except _Incompleto as e:
+        return e.r
+
+
+@st.cache_data(ttl=21600, show_spinner=False)  # 6 h
+def _fh_cache(ticker, clave):
+    import requests
+    try:
+        resp = requests.get("https://finnhub.io/api/v1/stock/metric",
+                            params={"symbol": ticker, "metric": "all", "token": clave}, timeout=15)
+    except Exception:
+        raise _Incompleto({"error": "Finnhub no respondió."})
+    if resp.status_code in (401, 403):
+        raise _Incompleto({"error": "Finnhub rechazó la clave: revisa FINNHUB_KEY en los Secrets."})
+    if resp.status_code == 429:
+        raise _Incompleto({"error": "Demasiadas consultas a Finnhub en un minuto. Espera un momento."})
+    try:
+        d = resp.json()
+    except Exception:
+        raise _Incompleto({"error": f"Finnhub respondió con un error ({resp.status_code})."})
+    if not (d.get("metric") or {}):
+        raise _Incompleto({"error": "Finnhub no tiene datos de este ticker (el plan gratis cubre EE. UU.)."})
+    return d
+
+
 def alpha_vantage(ticker):
     """Ficha de la empresa en Alpha Vantage (gratis: 25 consultas al día).
     Solo se guarda en caché si la respuesta es buena."""
@@ -119,8 +158,9 @@ def _av_cache(ticker, clave):
                          timeout=15).json()
     except Exception:
         raise _Incompleto({"error": "Alpha Vantage no respondió."})
-    if "Note" in d or "Information" in d:
-        raise _Incompleto({"error": "Se agotaron las 25 consultas diarias gratis de Alpha Vantage. Vuelve mañana."})
+    aviso = d.get("Note") or d.get("Information") or d.get("Error Message")
+    if aviso:
+        raise _Incompleto({"error": f"Alpha Vantage respondió: «{str(aviso)[:300]}»"})
     if not d or "Symbol" not in d:
         raise _Incompleto({"error": "Alpha Vantage no tiene datos de este ticker (solo cubre bien EE. UU.)."})
     return d
@@ -183,15 +223,34 @@ def _analizar(ticker):
             respaldo.append("BPA estimado tomado del consenso de analistas")
     crec, fuente = _crecimiento_5a(t), "analistas, 5 años"
 
-    # Respaldo 2: Alpha Vantage, si Yahoo no dio los beneficios
     nombre = info.get("shortName") or info.get("longName") or ""
-    aviso_av = ""
-    if bpa is None and bpa_fut is None:
-        av = alpha_vantage(ticker)
-        if "error" in av:
-            aviso_av = av["error"]
+    avisos = []
+
+    # Respaldo 2: Finnhub (60 consultas/minuto gratis) para el BPA de 12 meses y el crecimiento histórico
+    crec_hist = None
+    if bpa is None:
+        fh = finnhub(ticker)
+        if "error" in fh:
+            avisos.append(fh["error"])
         else:
-            bpa = _num(av.get("EPS"))
+            m = fh.get("metric") or {}
+            for k in ("epsTTM", "epsInclExtraItemsTTM", "epsExclExtraItemsTTM",
+                      "epsBasicExclExtraItemsTTM", "epsNormalizedAnnual", "epsAnnual"):
+                if _num(m.get(k)) is not None:
+                    bpa = _num(m.get(k))
+                    break
+            if bpa is None:
+                pe_fh = _num(m.get("peTTM")) or _num(m.get("peBasicExclExtraTTM")) or _num(m.get("peExclExtraTTM"))
+                if pe_fh and pe_fh > 0:
+                    bpa = precio / pe_fh
+            crec_hist = _num(m.get("epsGrowth5Y"))
+            if bpa is not None:
+                respaldo.append("BPA de 12 meses tomado de Finnhub (precio de Yahoo)")
+
+    # Respaldo 3: Alpha Vantage solo para el BPA estimado (en servidores compartidos suele fallar)
+    if bpa_fut is None and _clave_av():
+        av = alpha_vantage(ticker)
+        if "error" not in av:
             precio_av = None
             mc, acc = _num(av.get("MarketCapitalization")), _num(av.get("SharesOutstanding"))
             if mc and acc:
@@ -199,15 +258,19 @@ def _analizar(ticker):
             fpe = _num(av.get("ForwardPE"))
             if fpe and fpe > 0 and precio_av:
                 bpa_fut = precio_av / fpe
+                respaldo.append("BPA estimado de Alpha Vantage")
             pe_av, peg_av = _num(av.get("PERatio")), _num(av.get("PEGRatio"))
             if crec is None and pe_av and peg_av and peg_av > 0:
                 crec, fuente = pe_av / peg_av, "analistas (vía Alpha Vantage)"
+            if bpa is None and _num(av.get("EPS")) is not None:
+                bpa = _num(av.get("EPS"))
+                respaldo.append("BPA de 12 meses de Alpha Vantage")
             nombre = nombre or av.get("Name") or ""
-            if bpa is not None or bpa_fut is not None:
-                respaldo.append("Beneficios tomados de Alpha Vantage (precio de Yahoo)")
 
     if crec is None and bpa and bpa > 0 and bpa_fut:
         crec, fuente = (bpa_fut / bpa - 1) * 100, "implícito (BPA actual → estimado)"
+    if crec is None and crec_hist is not None:
+        crec, fuente = crec_hist, "histórico de los últimos 5 años (Finnhub)"
     if crec is None:
         fuente = "sin dato"
 
@@ -226,7 +289,7 @@ def _analizar(ticker):
         "lectura": lectura(per, crec, peg, bpa),
     }
     if bpa is None and bpa_fut is None:
-        r["lectura"] = "No llegaron los beneficios. " + (aviso_av or "Pulsa Analizar otra vez en un minuto.")
+        r["lectura"] = "No llegaron los beneficios. " + (" ".join(avisos) or "Pulsa Analizar otra vez en un minuto.")
         raise _Incompleto(r)
     return r
 
@@ -270,7 +333,7 @@ def _partes(texto):
 @st.cache_data(ttl=86400, show_spinner=False)
 def buscar(consulta):
     """Convierte nombre o ticker en ticker con el buscador de Yahoo.
-    Devuelve (ticker, otras coincidencias [(ticker, nombre)])."""
+    Devuelve (ticker, nombre, otras coincidencias [(ticker, nombre)])."""
     q = consulta.strip()
     try:
         quotes = yf.Search(q, max_results=8, news_count=0).quotes or []
@@ -279,10 +342,10 @@ def buscar(consulta):
     cand = [(x.get("symbol"), x.get("shortname") or x.get("longname") or "")
             for x in quotes if x.get("symbol") and x.get("quoteType") in ("EQUITY", "ETF")]
     if not cand:
-        return q.upper().replace(" ", ""), []
+        return q.upper().replace(" ", ""), "", []
     exacto = [c for c in cand if c[0].upper() == q.upper()]
     elegido = exacto[0] if exacto else cand[0]
-    return elegido[0], [c for c in cand if c[0] != elegido[0]][:4]
+    return elegido[0], elegido[1], [c for c in cand if c[0] != elegido[0]][:4]
 
 
 consultas = _partes(entrada)
@@ -291,13 +354,15 @@ if consultas:
     with st.spinner("Buscando y descargando datos..."):
         resueltos = [(q, *buscar(q)) for q in consultas]
         vistos, res = set(), []
-        for q, tk, otros in resueltos:
+        for q, tk, nom, otros in resueltos:
             if tk in vistos:
                 continue
             vistos.add(tk)
             r = dict(analizar(tk))
             r["busqueda"] = q if q.upper() != tk.upper() else ""
             r["otros"] = otros
+            if not r.get("nombre"):
+                r["nombre"] = nom
             res.append(r)
     ok = [r for r in res if "error" not in r]
 
